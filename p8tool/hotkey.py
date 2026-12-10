@@ -14,8 +14,17 @@ The keystrokes have to land in the PICO-8 window, so every backend focuses it,
 types, and then hands focus back to whatever had it before. Each one checks the
 focus actually moved first - typing ESCAPE and CTRL-R into the editor the user
 is working in would be worse than not reloading at all.
+
+The reload usually fires right after the user saves with CTRL-S in their
+editor, often while CTRL is still held. On X11 we wait for every modifier to be
+released before each keystroke instead of using xdotool --clearmodifiers: that
+option re-presses the modifiers it released once it is done, and if the user
+lets go in the meantime the modifier stays stuck down, and a release that
+lands between xdotool's own CTRL press and the R turns CTRL-R into a plain R.
 """
 
+import ctypes
+import ctypes.util
 import shutil
 import subprocess
 import sys
@@ -26,6 +35,10 @@ import time
 SETTLE = 0.06
 # PICO-8 has to finish leaving the cart before the reload key means "reload".
 BETWEEN_KEYS = 0.12
+# How often to check whether the user has let go of the modifier keys.
+MODIFIER_POLL = 0.02
+# A modifier held longer than this is taken to be stuck, not mid-save.
+MODIFIER_TIMEOUT = 5
 
 
 class HotkeyError(Exception):
@@ -165,13 +178,78 @@ def _x11(pid):
     if not windows:
         raise HotkeyError("no X window for PICO-8")
 
-    previous = _xdotool("getactivewindow", allow_fail=True).strip()
-    _xdotool("windowactivate", "--sync", windows[-1],
-             "key", "--clearmodifiers", "Escape",
-             "sleep", "%.2f" % BETWEEN_KEYS,
-             "key", "--clearmodifiers", "ctrl+r")
-    if previous:
-        _xdotool("windowactivate", previous, allow_fail=True)
+    held = _X11Modifiers()
+    previous = ""
+    try:
+        held.wait_for_release()
+        previous = _xdotool("getactivewindow", allow_fail=True).strip()
+        _xdotool("windowactivate", "--sync", windows[-1])
+        held.wait_for_release()
+        _xdotool("key", "Escape")
+        time.sleep(BETWEEN_KEYS)
+        held.wait_for_release()
+        _xdotool("key", "ctrl+r")
+        time.sleep(SETTLE)
+    finally:
+        if previous:
+            _xdotool("windowactivate", previous, allow_fail=True)
+        held.close()
+
+
+class _X11Modifiers:
+    """Reads which modifier keys are held, through libX11's XQueryPointer."""
+
+    # Shift, Control, Mod1 (Alt), Mod3, Mod4 (Super), Mod5 (AltGr). Lock (Caps
+    # Lock) and Mod2 (Num Lock) are toggles, not held keys, so they are left out.
+    HELD = 0x01 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80
+
+    def __init__(self):
+        self.lib = None
+        self.display = None
+        name = ctypes.util.find_library("X11")
+        if not name:
+            return
+        try:
+            lib = ctypes.CDLL(name)
+        except OSError:
+            return
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XQueryPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong] + [
+            ctypes.POINTER(ctypes.c_ulong)] * 2 + [
+            ctypes.POINTER(ctypes.c_int)] * 4 + [ctypes.POINTER(ctypes.c_uint)]
+        lib.XQueryPointer.restype = ctypes.c_int
+        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self.display = lib.XOpenDisplay(None)
+        if self.display:
+            self.lib = lib
+            self.root = lib.XDefaultRootWindow(self.display)
+
+    def held(self):
+        """The mask of modifier keys held now, or 0 if it cannot be read."""
+        if not self.lib:
+            return 0
+        windows = [ctypes.c_ulong() for _ in range(2)]
+        coords = [ctypes.c_int() for _ in range(4)]
+        mask = ctypes.c_uint()
+        self.lib.XQueryPointer(self.display, self.root,
+                               *[ctypes.byref(v) for v in windows + coords],
+                               ctypes.byref(mask))
+        return mask.value & self.HELD
+
+    def wait_for_release(self):
+        deadline = time.monotonic() + MODIFIER_TIMEOUT
+        while self.held():
+            if time.monotonic() > deadline:
+                raise HotkeyError("a modifier key is held down")
+            time.sleep(MODIFIER_POLL)
+
+    def close(self):
+        if self.lib:
+            self.lib.XCloseDisplay(self.display)
+            self.lib = None
 
 
 def _xdotool(*args, **kwargs):
